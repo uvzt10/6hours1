@@ -1,76 +1,93 @@
-name: Windows RDP via Ngrok
+name: Windows RDP via Ngrok (Fixed Credentials)
 
-on: [push]
+on:
+  workflow_dispatch: # Allows you to run this workflow manually from the Actions tab
+
+env:
+  NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
+  RDP_USERNAME: SAJAD
+  RDP_PASSWORD: SAJAD200761
 
 jobs:
-  rdp-setup:
+  build:
     runs-on: windows-latest
-    timeout-minutes: 360  # GitHub Free max runtime is 6 hours
+    timeout-minutes: 350 # Keep it slightly less than the 6-hour max
 
     steps:
-    - name: Download and extract Ngrok
+    - name: 1. Download and Configure Ngrok
       run: |
         Invoke-WebRequest "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-stable-windows-amd64.zip" -OutFile ngrok.zip
-        Expand-Archive ngrok.zip -DestinationPath "$env:USERPROFILE"
-        Remove-Item ngrok.zip
-        Copy-Item "$env:USERPROFILE\ngrok.exe" "$env:GITHUB_WORKSPACE"
+        Expand-Archive ngrok.zip
+        .\ngrok.exe config add-authtoken $env:NGROK_AUTH_TOKEN
+      shell: powershell
 
-    - name: Authenticate Ngrok
+    - name: 2. Create User and Enable RDP
       run: |
-        $ErrorActionPreference = "Stop"
-        .\ngrok.exe authtoken "${{ secrets.NGROK_AUTH_TOKEN }}"
-
-    - name: Enable RDP and Firewall
-      run: |
-        Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0
+        echo "Creating user '$env:RDP_USERNAME'..."
+        # Add a mask to hide the password in the logs
+        echo "::add-mask::$env:RDP_PASSWORD"
+        net user $env:RDP_USERNAME $env:RDP_PASSWORD /add /passwordchg:no
+        net localgroup administrators $env:RDP_USERNAME /add
+        
+        echo "Enabling RDP..."
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -name "fDenyTSConnections" -Value 0
         Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
-        New-NetFirewallRule -DisplayName "Allow RDP via Ngrok" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389
+      shell: powershell
 
-    - name: Create Admin User
+    - name: 3. Start Ngrok Tunnel and Get Address
+      id: ngrok_step
       run: |
-        net user kamel007 Kamel@123 /add
-        net localgroup administrators kamel007 /add
-
-    - name: Start Ngrok Tunnel
-      run: |
-        Start-Process -FilePath "$pwd\ngrok.exe" -ArgumentList "tcp 3389 --log=stdout" -NoNewWindow -RedirectStandardOutput ngrok.log
-
-        $tunnelUrl = $null
-        $timeout = 60
-
-        while ($timeout -gt 0 -and -not $tunnelUrl) {
-          Start-Sleep -Seconds 5
-          $timeout -= 5
+        echo "Starting Ngrok tunnel..."
+        Start-Process -FilePath ".\ngrok.exe" -ArgumentList "tcp 3389 --log=stdout" -NoNewWindow
+        
+        # Wait for Ngrok to initialize and create the tunnel
+        Start-Sleep -s 10
+        
+        $tunnelUrl = ""
+        $retries = 5
+        while ($retries -gt 0 -and -not $tunnelUrl ) {
           try {
-            $response = Invoke-RestMethod -Uri "http://localhost:4040/api/tunnels" -ErrorAction Stop
-            $tunnelUrl = $response.tunnels[0].public_url -replace "tcp://", ""
+            $tunnels = (Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" ).tunnels
+            if ($tunnels.Count -gt 0) {
+              $tunnelUrl = $tunnels[0].public_url -replace "tcp://", ""
+              echo "Successfully retrieved tunnel URL: $tunnelUrl"
+            } else {
+              echo "Ngrok API is up, but no tunnels found. Retrying..."
+            }
           } catch {
-            $logContent = Get-Content ngrok.log -ErrorAction SilentlyContinue
-            $tunnelUrl = $logContent | Select-String -Pattern "tcp://([a-zA-Z0-9\.\-]+:\d+)" | ForEach-Object { $_.Matches.Groups[1].Value }
+            echo "Failed to connect to Ngrok API. Retrying in 5 seconds..."
+          }
+          if (-not $tunnelUrl) {
+            Start-Sleep -s 5
+            $retries--
           }
         }
 
         if (-not $tunnelUrl) {
-          Write-Output "::error::Ngrok tunnel could not be established"
+          echo "::error::Could not establish Ngrok tunnel after multiple attempts."
           exit 1
         }
+        
+        echo "RDP_ADDRESS=$tunnelUrl" >> $env:GITHUB_ENV
+      shell: powershell
 
-        Write-Output "============================================"
-        Write-Output "||     âœ… RDP CONNECTION DETAILS         ||"
-        Write-Output "============================================"
-        Write-Output "Address: $tunnelUrl"
-        Write-Output "Username: kamel007"
-        Write-Output "Password: Kamel@123"
-        Write-Output "--------------------------------------------"
-        Write-Output "Instructions:"
-        Write-Output "1. Press Win + R, type 'mstsc' and hit Enter"
-        Write-Output "2. Connect to: $tunnelUrl"
-        Write-Output "3. Use credentials above"
-        Write-Output "============================================"
-
-        while ($true) { Start-Sleep -Seconds 300 }
-
-    - name: Cleanup Ngrok
-      if: always()
+    - name: 4. Display Connection Details
       run: |
-        Stop-Process -Name "ngrok" -Force -ErrorAction SilentlyContinue
+        echo "===================================================="
+        echo "✅ RDP Connection Ready!"
+        echo "===================================================="
+        echo "Address:  ${{ env.RDP_ADDRESS }}"
+        echo "Username: ${{ env.RDP_USERNAME }}"
+        echo "Password: ${{ env.RDP_PASSWORD }}"
+        echo "----------------------------------------------------"
+        echo "Note: The session will remain active for about 6 hours."
+        echo "===================================================="
+      shell: bash
+
+    - name: 5. Keep Workflow Alive
+      run: |
+        # This loop keeps the workflow running.
+        while ($true) {
+          Start-Sleep -Seconds 60
+        }
+      shell: powershell
